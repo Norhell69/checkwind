@@ -99,19 +99,47 @@ def returns(prices: pd.DataFrame, inst: pd.DataFrame, end: pd.Timestamp) -> dict
 # ---------------------------------------------------------------- dane
 
 @st.cache_data(ttl=1800, show_spinner="Pobieram ceny z Yahoo Finance…")
-def load_prices(tickers: tuple[str, ...], currencies: tuple[str, ...]) -> pd.DataFrame:
-    """Dzienne zamknięcia (z dywidendami) przeliczone na USD, jedna kolumna na ticker."""
+def load_prices(tickers: tuple[str, ...], currencies: tuple[str, ...]):
+    """Zwraca (ceny w USD, ceny w walucie notowania, data ostatniej realnej sesji każdego tickera)."""
     fx = sorted({c for c in currencies if c != "USD"})
     symbols = list(dict.fromkeys([*tickers, *[f"{c}USD=X" for c in fx]]))
     raw = yf.download(symbols, period="3y", auto_adjust=True, progress=False)["Close"]
     if isinstance(raw, pd.Series):
         raw = raw.to_frame(symbols[0])
     raw.index = pd.to_datetime(raw.index).tz_localize(None)
-    raw = raw.sort_index().ffill()  # różne kalendarze giełd
+    raw = raw.sort_index()
+    last_obs = raw.apply(lambda col: col.last_valid_index())  # przed uzupełnieniem luk
+    raw = raw.ffill()  # różne kalendarze giełd
     out = pd.DataFrame(index=raw.index)
+    local = pd.DataFrame(index=raw.index)
     for t, c in zip(tickers, currencies):
+        local[t] = raw[t]
         out[t] = raw[t] if c == "USD" else raw[t] * raw[f"{c}USD=X"]
-    return out
+    return out, local, last_obs
+
+
+def audit_table(usd: pd.DataFrame, local: pd.DataFrame, last_obs: pd.Series,
+                inst: pd.DataFrame, windows: list[tuple[str, pd.Timestamp]]) -> pd.DataFrame:
+    """Daty i ceny użyte w obliczeniach, do porównania z historią na Yahoo."""
+    rows = []
+    for label, end in windows:
+        cut = end - pd.DateOffset(months=MONTHS)
+        for _, row in inst.iterrows():
+            t = row["Ticker Yahoo"]
+            lp, up = local[t].dropna(), usd[t].dropna()
+            a, b = lp[:cut], lp[:end]
+            if a.empty or b.empty:
+                continue
+            rows.append({
+                "Okno": label, "Ticker": t, "Waluta": row["Waluta"],
+                "Ostatnia sesja w danych": last_obs.get(t).date() if pd.notna(last_obs.get(t)) else None,
+                "Data start": a.index[-1].date(), "Cena start": a.iloc[-1],
+                "Data koniec": b.index[-1].date(), "Cena koniec": b.iloc[-1],
+                "Kurs start": up[:cut].iloc[-1] / a.iloc[-1], "Kurs koniec": up[:end].iloc[-1] / b.iloc[-1],
+                "Zwrot w walucie notowania (%)": (b.iloc[-1] / a.iloc[-1] - 1) * 100,
+                "Zwrot 12M w USD (%)": (up[:end].iloc[-1] / up[:cut].iloc[-1] - 1) * 100,
+            })
+    return pd.DataFrame(rows)
 
 
 def default_df() -> pd.DataFrame:
@@ -176,7 +204,7 @@ def instruments_tab() -> None:
 def results_tab() -> None:
     inst: pd.DataFrame = st.session_state.inst
     try:
-        prices = load_prices(tuple(inst["Ticker Yahoo"]), tuple(inst["Waluta"]))
+        prices, local, last_obs = load_prices(tuple(inst["Ticker Yahoo"]), tuple(inst["Waluta"]))
         if prices.empty:
             raise ValueError("Yahoo nie zwróciło żadnych cen (brak połączenia lub błędny ticker)")
         today = prices.index[-1]
@@ -237,6 +265,14 @@ def results_tab() -> None:
     legend = [f"// {ID[k]:<9}= {inst.loc[k, 'Pełna nazwa']}" for k in inst.index]
     header = ["r = {" + ", ".join(f"{ID[k]}:{r_sig[k]:.2f}" for k in inst.index) + "}  // zwrot 12M %, USD", ""]
     st.code("\n".join([*legend, "", *header, *steps_sig, "", f"=> SELECT {ID[win_sig]}"]), language="text")
+
+    with st.expander("Szczegóły obliczeń (do porównania z Yahoo)"):
+        audit = audit_table(prices, local, last_obs, inst, [("sygnał", eom), ("dziś", today)])
+        st.dataframe(audit, hide_index=True, use_container_width=True)
+        st.caption(
+            "Ceny w walucie notowania, skorygowane o dywidendy (Adj Close). Zwrot w USD uwzględnia zmianę kursu "
+            "między datą startu a końca. Okno 12M liczone od ostatniego zamknięcia na lub przed datą sprzed roku."
+        )
 
     st.caption(
         f"Źródło danych: yfinance. Sygnał liczony z zamknięcia sesji {eom:%d.%m.%Y}, podgląd z {today:%d.%m.%Y}. "
