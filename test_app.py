@@ -60,6 +60,14 @@ def test_last_month_end():
     assert app.last_month_end(idx) == pd.Timestamp("2026-11-30")
 
 
+def test_drop_open_session_and_month_end_on_first_day():
+    idx = pd.bdate_range("2026-10-01", "2026-12-01")
+    now = pd.Timestamp("2026-12-01 10:00")
+    closed = app.drop_open_session(pd.DataFrame({"a": range(len(idx))}, index=idx), now)
+    assert closed.index[-1] == pd.Timestamp("2026-11-30")
+    assert app.last_month_end(closed.index, now) == pd.Timestamp("2026-11-30")
+
+
 # ------------------------------------------------------------ pełny interfejs z podmienionym Yahoo
 
 def fake_download(symbols, **kwargs):
@@ -83,3 +91,6 @@ def test_ui_runs_end_to_end():
     assert not at.exception, at.exception
     assert not at.error, [e.value for e in at.error]
     assert any("SELECT" in c.value for c in at.code)
+    html_out = " ".join(m.value for m in at.markdown)
+    assert "gm-t" in html_out and "wybrane" in html_out
+    assert any("emocje" in c.value for c in at.caption)

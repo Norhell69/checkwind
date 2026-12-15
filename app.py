@@ -86,10 +86,15 @@ def trailing_return(s: pd.Series, end: pd.Timestamp, months: int = MONTHS) -> fl
     return (at_end.iloc[-1] / at_start.iloc[-1] - 1) * 100
 
 
-def last_month_end(index: pd.DatetimeIndex) -> pd.Timestamp:
+def last_month_end(index: pd.DatetimeIndex, today: pd.Timestamp | None = None) -> pd.Timestamp:
     """Ostatnia sesja poprzedniego miesiąca kalendarzowego (data sygnału)."""
-    first_of_month = index[-1].replace(day=1)
+    first_of_month = pd.Timestamp(today if today is not None else index[-1]).replace(day=1).normalize()
     return index[index < first_of_month][-1]
+
+
+def drop_open_session(df: pd.DataFrame, now: pd.Timestamp) -> pd.DataFrame:
+    """Usuwa wiersze z dzisiejszą datą, bo dzisiejsza świeczka może być jeszcze nieustalona."""
+    return df[df.index < now.normalize()]
 
 
 def returns(prices: pd.DataFrame, inst: pd.DataFrame, end: pd.Timestamp) -> dict[str, float]:
@@ -161,6 +166,34 @@ CSS = f"""
 """
 
 
+CSS_EXTRA = """
+<style>
+.gm-t-wrap{overflow-x:auto;border:1px solid #1f2e29;border-radius:12px;background:#0e1513}
+.gm-t{width:100%;border-collapse:collapse;font-size:14px;color:#e8f3ee}
+.gm-t th{text-align:left;font-size:12px;color:#93aaa0;font-weight:600;padding:10px 12px;background:#131d1a;border-bottom:1px solid #1f2e29}
+.gm-t td{padding:11px 12px;border-bottom:1px solid #1f2e29;vertical-align:top}
+.gm-t tr:last-child td{border-bottom:0}
+.gm-t tr.win td{background:#18241a;font-weight:700}
+.gm-t .num{text-align:right;white-space:nowrap}
+.gm-t .fn{font-size:12px;font-weight:400;color:#93aaa0;margin-top:2px}
+.gm-tag{font-size:11px;font-weight:700;color:#fff;background:#5E7D4F;border-radius:99px;padding:2px 8px;margin-left:8px}
+.gm-show-sm{display:none}
+@media (max-width:640px){
+  .block-container{padding:1rem .75rem 3rem !important}
+  h1{font-size:2rem !important}
+  .gm-card{padding:18px}
+  .gm-big{font-size:28px}
+  .gm-mid{font-size:20px}
+  .gm-t{font-size:13px}
+  .gm-t th,.gm-t td{padding:9px 8px}
+  .gm-hide-sm{display:none}
+  .gm-show-sm{display:block}
+  [data-testid="stCode"] pre{font-size:11px}
+}
+</style>
+"""
+
+
 def pct(v: float) -> str:
     return f"{v:+.2f}".replace(".", ",") + "%"
 
@@ -173,6 +206,28 @@ def card(cls: str, label: str, name: str, big: bool, value: float, detail: str) 
         f'<div class="gm-sub">{html.escape(detail)}</div>'
         f'<div style="font-weight:600;margin-top:6px">{pct(value)} 12M w USD</div></div>'
     )
+
+
+def results_table(inst: pd.DataFrame, r_sig: dict, r_live: dict, win: str) -> str:
+    """Tabela HTML: na telefonie chowa kolumnę z tickerem i pokazuje ticker pod nazwą funduszu."""
+    e = html.escape
+    rows = []
+    for k in inst.index:
+        row = inst.loc[k]
+        tag = '<span class="gm-tag">wybrane</span>' if k == win else ""
+        ticker = f"{e(row['Ticker Yahoo'])} ({e(row['Ticker XTB'])})"
+        rows.append(
+            f'<tr class="{"win" if k == win else ""}">'
+            f'<td>{e(row["Klasa aktywów"])}{tag}<div class="fn">{e(row["Pełna nazwa"])}</div>'
+            f'<div class="fn gm-show-sm">{ticker}</div></td>'
+            f'<td class="gm-hide-sm">{ticker}</td>'
+            f'<td class="num">{pct(r_sig[k])}</td><td class="num">{pct(r_live[k])}</td></tr>'
+        )
+    head = (
+        '<tr><th>Aktywo</th><th class="gm-hide-sm">Ticker Yahoo (XTB)</th>'
+        '<th class="num">12M, koniec miesiąca</th><th class="num">12M, dziś</th></tr>'
+    )
+    return f'<div class="gm-t-wrap"><table class="gm-t"><thead>{head}</thead><tbody>{"".join(rows)}</tbody></table></div>'
 
 
 def instruments_tab() -> None:
@@ -207,8 +262,10 @@ def results_tab() -> None:
         prices, local, last_obs = load_prices(tuple(inst["Ticker Yahoo"]), tuple(inst["Waluta"]))
         if prices.empty:
             raise ValueError("Yahoo nie zwróciło żadnych cen (brak połączenia lub błędny ticker)")
-        today = prices.index[-1]
-        eom = last_month_end(prices.index)
+        now = pd.Timestamp.now(tz="Europe/Warsaw").tz_localize(None)
+        prices, local = drop_open_session(prices, now), drop_open_session(local, now)
+        today = prices.index[-1]  # ostatnia zamknięta sesja
+        eom = last_month_end(prices.index, now)
         r_sig, r_live = returns(prices, inst, eom), returns(prices, inst, today)
     except Exception as exc:  # brak sieci, zły ticker, pusta odpowiedź Yahoo
         st.error(f"Nie udało się pobrać lub przeliczyć danych z Yahoo Finance: {exc}")
@@ -233,25 +290,13 @@ def results_tab() -> None:
         unsafe_allow_html=True,
     )
     c2.markdown(
-        card("gm-side", f"Podgląd dzienny, niewiążący ({today:%d.%m.%Y})",
+        card("gm-side", f"Podgląd, niewiążący (zamknięcie {today:%d.%m.%Y})",
              inst.loc[win_live, "Klasa aktywów"], False, r_live[win_live], "Może zmienić się w trakcie miesiąca."),
         unsafe_allow_html=True,
     )
 
     st.subheader("Wyniki klas aktywów")
-    df = pd.DataFrame({
-        "Aktywo": [inst.loc[k, "Klasa aktywów"] + (" (wybrane)" if k == win_sig else "") for k in inst.index],
-        "Fundusz": inst["Pełna nazwa"].values,
-        "Ticker Yahoo (XTB)": [f"{t} ({x})" for t, x in zip(inst["Ticker Yahoo"], inst["Ticker XTB"])],
-        "12M, koniec miesiąca": [r_sig[k] for k in inst.index],
-        "12M, dziś": [r_live[k] for k in inst.index],
-    })
-    winner_pos = list(inst.index).index(win_sig)
-    styled = (
-        df.style.format({"12M, koniec miesiąca": "{:+.2f}%", "12M, dziś": "{:+.2f}%"})
-        .apply(lambda row: ["background-color:#18241a" if row.name == winner_pos else ""] * len(row), axis=1)
-    )
-    st.dataframe(styled, hide_index=True, use_container_width=True)
+    st.markdown(results_table(inst, r_sig, r_live, win_sig), unsafe_allow_html=True)
     st.caption("Przeliczono do USD.")
 
     st.subheader("Wykres 12M")
@@ -275,14 +320,15 @@ def results_tab() -> None:
         )
 
     st.caption(
-        f"Źródło danych: yfinance. Sygnał liczony z zamknięcia sesji {eom:%d.%m.%Y}, podgląd z {today:%d.%m.%Y}. "
-        "Wybór nie gwarantuje zysku."
+        f"Źródło danych: yfinance. Sygnał liczony z zamknięcia sesji {eom:%d.%m.%Y}, podgląd z ostatniej zamkniętej "
+        f"sesji ({today:%d.%m.%Y}). Podgląd może różnić się o ułamek punktu od „1Y” na Yahoo, które startuje z innej daty. "
+        "Wybór nie gwarantuje zysku, a jedynie emocje :P"
     )
 
 
 def main() -> None:
     st.set_page_config(page_title="Gold Momentum", page_icon="🪙", layout="wide")
-    st.markdown(CSS, unsafe_allow_html=True)
+    st.markdown(CSS + CSS_EXTRA, unsafe_allow_html=True)
     if "inst" not in st.session_state:
         st.session_state.inst = default_df()
 
